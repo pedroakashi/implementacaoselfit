@@ -1,78 +1,18 @@
-# Preencher todos os campos com (Obrigatorio)
+Oi, Letícia, tudo bem?
 
-project:
-  language: python
+Estou desenvolvendo a captura de curvas do IM8 para o Murex Uruguai (Lambda obterdadoscurva) e queria tirar uma dúvida sobre os dados do ambiente de DEV.
 
-build:
-  python-version: '3.12'      # Default: '3.11'. Versao que o projeto sera buildado
-  working-directory: 'app'    # Default: '.'. Pasta onde se encontra o projeto e os comandos serão executados a partir dela
-  architecture: 'x64'         # Default: 'x64'. Arquitetura a qual será feito o build. Opções: x64, x86 e arm64.
-  requirement-path: 'requirements.txt'
+A Lambda já está em DEV e funcionando com a curva BRL_BRm0, que retorna pontos na data de 02/12/2026. Porém, ao testar as curvas do escopo do projeto (39 curvas do guia de implementação), encontrei o seguinte:
 
-test:
-  working-directory: 'app'
-  requirement-path: 'requirements-tests.txt'
+- As curvas estão cadastradas no cadastrocurvas de DEV (a API retorna tipo e convenção de prazo corretamente);
+- O pontoscurvas retorna "Curva não existe ou não possui pontos para o dia solicitado" para todas elas. Testei as datas de 24/11 a 09/12, com e sem filtro_vertices;
+- A V_CUI_KLm0_RM01 (8304) retornou erro 500 (Internal Server Error) na data de 02/12.
 
-publish:
-  exclude-folder-or-file: 'off' # Informe o nome do(s) arquivo(s) ou diretório(s) caso desejar excluí-lo(s) do empacotamento
-  deploy-only: '.'
-  copy-all-dependency: true
-  install-dependency-path: '.'
+Por isso, gostaria de confirmar:
+1. Os pontos dessas curvas são populados apenas em HOM/PROD, ou deveriam existir também em DEV?
+2. Se existirem em DEV, há alguma curva do escopo e data que eu possa usar para teste?
+3. Caso não existam, seria possível gerar pontos para 2 ou 3 curvas em DEV, da mesma forma que foi feito com a BRL_BRm0? Sugestão: ITLUP_KLm0_RM01 (6475), CUI_KLm0_RM01 (6453) e USD_KLm0_RM01 (2305).
 
-infra:
-  terraform:
-    version: "1.5.7"            # Versão do Terraform a ser utilizada
-    working-directory: 'infra/' # Obrigatorio informar o Path de infraestrutura
-    aws-statefile-acl: "private"
-    aws-s3-data-retention: 0
-    aws-s3-data-classification: "Interna"
-    aws-tech-team-email: "CRTRTProdOpsNovosProdutos@correio.itau.com.br"
-    aws-owner-contact-email: "CRTRTProdOpsNovosProdutos@correio.itau.com.br"
-    destroy: "false"
+Se ajudar no rastreio, segue o correlation ID de um dos testes: ea2657e3-f4a5-11f1-8fe4-4b0f1ef44c0f
 
-deploy:
-  aws:
-    dev:
-      account: "338890946726"   # Tesourariamurex-dev
-      region:  "sa-east-1"
-    hom:
-      account: "494148151653"   # Tesourariamurex-hom
-      region:  "sa-east-1"
-    prod:
-      account: "140871378767"   # Tesourariamurex-prod
-      region:  "sa-east-1"
-
-quality:
-  sonar:
-    language: python            # A linguagem que será feita a análise de código
-    working-directory: 'app'    # O path que se encontra o projeto
-    projectPropertiesPath: ''   # O path que se encontra o arquivo sonar-project.properties
-    parameters: ''              # Parametros adicionais para o build Ex. -Dsonar.projectKey=myproject
-
-security:
-  fortify:
-    environment-analyse: 'public_cloud' # Default: 'private_cloud'. Associado a instancia do fortify (Obrigatorio)
-    sigla-app: 'MX3-L1001'              # Sigla app cadastrada no BOH (Obrigatorio) - trocar quando o El passar a do repositório
-    sigla: 'MX3'                        # Sigla cadastrada no BOH (Obrigatorio)
-    nome-aws: 'AWS_APP'                 # TROCAR: copiar o nome-aws do .iupipes.yml da obterdadospreco (Obrigatorio)
-    produto-aws: 'Tesourariamurex'      # Nome da conta AWS (Obrigatorio)
-
-taac:
-  dev:
-    failOnError: false ##Em caso de teste com falha, o step do taac apresenta erro(fica vermelho)
-    codebuild:
-      computeType: "BUILD_GENERAL1_SMALL" ##Tipo de maquina codebuild provisionado para executar o teste
-  hom:
-    failOnError: false
-    codebuild:
-      computeType: "BUILD_GENERAL1_SMALL"
-
-p4all:
-  dev:
-    failOnError: false ##Em caso de teste com falha, o step do Performance4All apresenta erro (fica vermelho)
-    codebuild:
-      computeType: "BUILD_GENERAL1_SMALL" ##Tipo de máquina codebuild provisionado para executar o teste
-  hom:
-    failOnError: false
-    codebuild:
-      computeType: "BUILD_GENERAL1_SMALL"
+Obrigado desde já!
