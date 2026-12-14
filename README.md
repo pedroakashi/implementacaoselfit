@@ -1,206 +1,263 @@
-# Deploy: taxa + DynamoDB no tfvars (+ melhorias opcionais)
+# Teste ponta a ponta em DEV: versão final (taxa + DynamoDB + configuração Murex)
 
-Um deploy por repo:
-- **Repo da `obterdadoscurva`**: código da taxa + tfvars de DEV com DynamoDB + (opcional) 3 melhorias
-- **Repo da `gravardadosmurexuruguai`**: só o tfvars de DEV com `TABLE_NAME`
+Versão em DEV:
+- **`obterdadoscurva`**: taxa nos pilares + DynamoDB (`TABLE_NAME`, `TTL_DIAS`, `CAPITALIZACAO`)
+- **`gravardadosmurexuruguai`**: DynamoDB (`TABLE_NAME`) + `curvas_murex_dev_teste.json` com ITLUP, CUI e USD_KLm0
 
-O tfvars só repete o que já está no console. Sem ele, o próximo deploy apaga o `TABLE_NAME` e o `TTL_DIAS`.
+Fluxo testado:
+
+**evento → captura (IM8 + taxa) → DynamoDB → SQS (só as chaves) → gravação (lê do DynamoDB) → XML → status `DELIVERED`**
+
+| Teste | O que prova | Resultado esperado |
+|---|---|---|
+| **T1**: CUI 10/12 | A correção da configuração Murex + o fluxo completo | `DELIVERED` |
+| **T2**: USD_KLm0 10/12 | Curva grande (66 pilares) | `DELIVERED` |
+| **T3**: repetir o T1 igual | Evento repetido | `DUPLICADA`, sem novo item |
+| **T4**: CUI 10/12 com outro horário | Republicação com os mesmos pontos | `DUPLICADA` + item `DUPLICATE` |
+
+> **Regras:**
+> - Na fila principal (`murex-curves-queue-dev`), **nunca** use **Pesquisar mensagens**: só olhe os números e os gráficos.
+> - Cada `data_inclusao` funciona **uma vez**. Use exatamente os horários deste guia.
+> - Os gráficos e os logs mostram o horário em **UTC** (horário de Brasília **+3h**).
 
 ---
 
-## PARTE A: Repo da `obterdadoscurva`
+## PASSO 0: Preparar (antes dos testes)
 
-### A.1. Código da taxa
-Aplique o **`README_taxa_obterdadoscurva.md`**:
-1. `app/src/pilares_service.py`: substituir o arquivo inteiro.
-2. `app/lambda_function.py`: trocar `filtrar_pilares(resposta)` por `filtrar_pilares(resposta, curva.convencao_prazo)`.
-3. `app/tests/test_pilares_service.py`: colar os 4 testes no final.
+### 0.1. Layer do CA na captura
+1. Console → **Lambda** → **`obterdadoscurva`** → aba **Código** → role até **Camadas**.
+2. Tem que aparecer **`cloudsec-itau-ca-bundle-lambda-layer`**, versão **15**.
+3. Se não aparecer: **Adicionar uma camada** → **Especificar um ARN** → cole
+   ```
+   arn:aws:lambda:sa-east-1:984688426935:layer:cloudsec-itau-ca-bundle-lambda-layer:15
+   ```
+   → **Verificar** → **Adicionar**.
 
-### A.2. tfvars de **DEV**: variáveis de ambiente
-Dentro do bloco das variáveis de ambiente, ajuste ou adicione estas linhas:
-```hcl
-"TABLE_NAME"    = "murex-curves-capture-dev",
-"TTL_DIAS"      = "90",
-"CAPITALIZACAO" = "exponencial",
-```
-- `TABLE_NAME` já existe com `""`: só troque o valor.
-- `TTL_DIAS` e `CAPITALIZACAO` são linhas novas.
-- O `CAPITALIZACAO` já é o padrão do código. Deixar explícito permite trocar para `"linear"` se o Alex confirmar, sem mexer no código.
+### 0.2. Variáveis da captura
+**`obterdadoscurva`** → **Configuração** → **Variáveis de ambiente**:
 
-### A.3. tfvars de **HOM**: não mexer no `TABLE_NAME`
-Deixe `"TABLE_NAME" = ""` no HOM. A tabela `murex-curves-capture-hom` **ainda não existe**, e apontar para uma tabela inexistente quebra a captura em HOM.
-
-### A.4. (Opcional) 3 melhorias do repo novo
-Valem a pena para o teste do Kafka em HOM. **Antes, confira se o seu repo já tem cada uma:**
-
-| Melhoria | Como saber se já tem |
+| Chave | Valor |
 |---|---|
-| Log dos campos do evento inválido | Procure `_resumo_evento` no `app/lambda_function.py` |
-| Mensagem clara no HTTP 204 | Procure `HTTP 204` no `app/src/im8_curvas_service.py` |
-| 39ª curva (SEK) | Procure `2334` no `app/src/curvas_escopo.py` |
+| `TABLE_NAME` | `murex-curves-capture-dev` |
+| `TTL_DIAS` | `90` |
+| `CAPITALIZACAO` | `exponencial` |
 
-Se já tiver, pule.
+### 0.3. Variáveis e gatilho da gravação
+**`gravardadosmurexuruguai`** → **Configuração** → **Variáveis de ambiente**:
 
-#### A.4.1. Log dos campos do evento inválido: `app/lambda_function.py`
+| Chave | Valor |
+|---|---|
+| `TABLE_NAME` | `murex-curves-capture-dev` |
+| `CURVAS_MUREX_CONFIG` | `curvas_murex_dev_teste.json` |
+| `DESTINO` | `local` |
 
-**1)** Procure a linha:
-```python
-            logger.error("Evento de curva inválido, descartado.", erro=str(e))
-```
-Troque por:
-```python
-            logger.error("Evento de curva inválido, descartado.", erro=str(e), **_resumo_evento(elemento))
-```
-> Se no seu arquivo a variável do laço não se chamar `elemento`, use o nome que estiver lá, aquele que é passado para `CurvaEventModel.from_event(...)`.
+Depois, no menu da esquerda → **Gatilhos** → tem que aparecer **SQS: murex-curves-queue-dev** com **state: Enabled**.
 
-**2)** Cole esta função no final do arquivo:
-```python
-def _resumo_evento(elemento):
-    """Campos e início do conteúdo de um evento inválido: no primeiro evento real do tópico, mostra os nomes
-    dos campos que chegaram (para ajustar o curva_event_model.py se forem diferentes do esperado)."""
-    try:
-        campos = sorted(elemento.keys()) if isinstance(elemento, dict) else type(elemento).__name__
-        amostra = json.dumps(elemento, ensure_ascii=False, default=str)[:500]
-    except Exception:
-        campos, amostra = "?", repr(elemento)[:500]
-    return {"campos_recebidos": campos, "amostra_evento": amostra}
-```
-> Confira se existe `import json` no topo do arquivo.
+### 0.4. Zerar a DLQ
+1. Console → **SQS** → clique em **`murex-curves-queue-dev-dlq`**.
+2. Botão **Limpar** → digite o texto de confirmação → **Limpar**.
+3. Espere **1 minuto** → atualize (↻) → **Mensagens disponíveis = 0**.
 
-**3)** Teste: cole no final de `app/tests/test_lambda_function.py`:
-```python
-def test_resumo_do_evento_invalido_mostra_os_campos_recebidos():
-    """No primeiro evento real do tópico, se vier INVALIDO, o log mostra os nomes dos campos que chegaram."""
-    resumo = lambda_function._resumo_evento({"cod_curva": "6475", "nom_curva": "ITLUP_KLm0_RM01"})
-    assert resumo["campos_recebidos"] == ["cod_curva", "nom_curva"]
-    assert "ITLUP_KLm0_RM01" in resumo["amostra_evento"]
-    assert lambda_function._resumo_evento(None)["campos_recebidos"] == "NoneType"
-```
+> A mensagem antiga da CUI (que falhou às 14:05 UTC) vai junto. Tudo bem: o T1 testa a CUI de novo.
 
-#### A.4.2. Mensagem clara no HTTP 204: `app/src/im8_curvas_service.py`
-No método `_get`, procure a linha `mensagem = response.reason` (logo antes do `raise HttpRequestError(...)`) e coloque **logo abaixo dela**:
-```python
-            if response.status_code == 204:                # resposta vazia: nada encontrado para essa curva/data
-                mensagem = (f"{nome_chamada} sem conteúdo (HTTP 204) para a curva {curva.nome_curva}: "
-                            "curva não encontrada no IM8 deste ambiente")
-```
-e confira se o `raise` logo abaixo usa `message=mensagem`:
-```python
-            raise HttpRequestError(message=mensagem, status_code=response.status_code,
-                                   url_called=response.url, detalhe=detalhe)
-```
-> Se o seu `_get` não tiver a variável `mensagem` (usar `message=response.reason` direto), **pule esta melhoria**: ela depende da versão nova do arquivo.
-
-#### A.4.3. 39ª curva: `app/src/curvas_escopo.py`
-No dicionário de curvas, logo abaixo da linha do `JPY_KLm0_RM01`, adicione:
-```python
-    "2334": "SEK_KLm0_RM01",             # DC-360
-```
-Teste: cole no final de `app/tests/test_curvas_escopo.py`:
-```python
-def test_escopo_tem_as_39_curvas_do_guia(monkeypatch):
-    monkeypatch.delenv("CURVAS_PERMITIDAS", raising=False)
-    assert len(CURVAS_PADRAO) == 39
-    assert CURVAS_PADRAO["2334"] == "SEK_KLm0_RM01"
-    assert esta_no_escopo("2334")
-```
-> Se esse arquivo de teste não importar `CURVAS_PADRAO` e `esta_no_escopo`, adicione no topo: `from src.curvas_escopo import CURVAS_PADRAO, esta_no_escopo`
-
-### A.5. Rodar os testes
-No terminal, dentro da pasta `app`:
-```
-python -m pytest tests -q
-```
-Tudo tem que passar (`passed`, sem `failed`). Se falhar, **não faça commit**: me mande o print.
-
-### A.6. Subir
-1. GitHub Desktop → **Current branch** → **New branch** → `feature/taxa-dynamo-dev` (a partir da `develop`).
-2. Commit: `Taxa nos pilares + DynamoDB no tfvars de DEV`
-3. **Publish branch** → **Create Pull Request** → base **`develop`**.
-4. Espere o **1-[FEAT] Build & PR** ficar verde → **merge** → acompanhe o **2-[DEV] Build & Deploy**.
-
-### A.7. Depois do deploy
-1. **Readicione a layer do CA**: **Lambda** → **`obterdadoscurva`** → **Código** → **Camadas** → **Adicionar uma camada** → **Especificar um ARN** →
-   `arn:aws:lambda:sa-east-1:984688426935:layer:cloudsec-itau-ca-bundle-lambda-layer:15` → **Verificar** → **Adicionar**.
-2. **Conferir as variáveis**: **Configuração** → **Variáveis de ambiente** → `TABLE_NAME`, `TTL_DIAS` e `CAPITALIZACAO` têm que estar lá com os valores do A.2.
+### 0.5. Anotar o horário de início
+Anote a hora local em que vai começar o T1, por exemplo **12:45** (= **15:45 UTC**).
 
 ---
 
-## PARTE B: Repo da `gravardadosmurexuruguai`
+## T1: CUI 10/12 (fluxo completo)
 
-### B.1. tfvars de **DEV**
-No bloco das variáveis de ambiente, troque:
-```hcl
-"TABLE_NAME" = "murex-curves-capture-dev",
-```
-E confira, fora do bloco:
-```hcl
-availability_zones = ["sa-east-1b"]
-```
+### T1.1. Disparar
+1. **Lambda** → **`obterdadoscurva`** → aba **Testar** → marque **Criar novo evento**.
+2. **Nome do evento**: `t1-cui-1012`
+3. Em **JSON do evento**, apague tudo e cole:
 
-### B.2. tfvars de **HOM**
-Deixe `"TABLE_NAME" = ""`.
-
-### B.3. Testar e subir
-1. Na pasta `app`: `python -m pytest tests -q` → tudo `passed`.
-2. Branch `feature/dynamo-dev` → commit `DynamoDB no tfvars de DEV` → PR para a `develop` → merge → deploy.
-3. Depois do deploy: **Configuração** → **Variáveis de ambiente** → `TABLE_NAME` = `murex-curves-capture-dev`.
-
-> Se os dois PRs forem ao mesmo tempo, não tem ordem obrigatória: o console já está com a tabela ligada nas duas, e o deploy só confirma os mesmos valores.
-
----
-
-## PARTE C: Teste final (depois dos dois deploys)
-
-### C.1. Captura com taxa + DynamoDB
-1. **`obterdadoscurva`** → **Testar** → **Criar novo evento** → nome `pos-deploy-itlup`.
-2. Cole (com um `data_inclusao` **novo**, para não cair em DUPLICADA):
 ```json
 [
   {
     "payload": {
       "key": null,
       "value": {
-        "codigo_curva": "6475",
-        "nome_curva": "ITLUP_KLm0_RM01",
+        "codigo_curva": "6453",
+        "nome_curva": "CUI_KLm0_RM01",
         "data_liberacao": "20261210",
-        "data_inclusao": "2026-12-14T15:00:00Z"
+        "data_inclusao": "2026-12-14T16:00:00Z"
       }
     }
   }
 ]
 ```
-3. **Salvar** → **Testar** → esperado: `"status": "CAPTURADA"` e `"enviada_fila": true`.
 
-### C.2. Conferir na tabela
-1. **DynamoDB** → **`murex-curves-capture-dev`** → **Explorar itens da tabela**.
-2. Item `CURVE#6475#20261210` / `EVENT#2026-12-14T15:00:00Z` → status **`DELIVERED`**.
-3. Abra o item → campo **`pillars`** → cada pilar tem que ter **`taxa`**, além de `pu` e `fator`.
-   A `taxa` vem em %, por exemplo `6.25` (no XML de referência do Alex, o pilar de 1 ano da ITLUP é 6,25%).
-4. **Print disso para o Nath.**
+4. **Salvar** → **Testar** → abra **Detalhes**.
+
+### T1.2. Resultado esperado da captura
+
+| Campo | Valor esperado |
+|---|---|
+| `correlation_id` (no topo) | **anote** |
+| `resultados[0].status` | `"CAPTURADA"` |
+| `resultados[0].convencao_prazo` | `"DC - 360"` |
+| `resultados[0].total_pilares` | `17` |
+| `resultados[0].enviada_fila` | `true` |
+| `resultados[0].pk` | `"CURVE#6453#20261210"` |
+| `resultados[0].sk` | `"EVENT#2026-12-14T16:00:00Z"` |
+| `resultados[0].mensagem_sqs` | só `correlation_id`, `pk`, `sk` e `curva` (**sem** `pilares`) |
+
+### T1.3. Conferir na tabela
+Espere **1 minuto**.
+1. Console → **DynamoDB** → **Tabelas** → **`murex-curves-capture-dev`** → **Explorar itens da tabela** → **Executar**.
+2. Ache **PK** `CURVE#6453#20261210` / **SK** `EVENT#2026-12-14T16:00:00Z`:
+
+| Coluna | Valor esperado |
+|---|---|
+| `status` | **`DELIVERED`** ✅ |
+| `correlationId` | o mesmo anotado no T1.2 |
+| `totalPillars` | `17` |
+| `deliveredFile` | `/tmp/curvas_xml/CUI_KLm0_RM01_20261210_v1_20261214T160000Z.xml` |
+| `deliveredBytes` | um número |
+| `deliveredFileHash` | um hash |
+| `ttl` | um número (a expiração, daqui a 90 dias) |
+| `lastError` | vazio |
+
+3. Clique no item → **`pillars`** → abra um pilar → tem que ter: `data_vencimento`, `dias_corridos`, `dias_uteis`, `pu`, `fator` e **`taxa`**.
+4. **📸 Print 1:** o item `DELIVERED`. **📸 Print 2:** um pilar com a `taxa`.
 
 ---
 
-## Se der erro
+## T2: USD_KLm0 10/12 (curva grande)
 
-| Onde | O que aparece | O que fazer |
-|---|---|---|
-| A.5 | Teste falhando | Não commitar: print do erro |
-| A.7 | Captura com erro de SSL / `ca_bundle.crt` | A layer do CA não foi readicionada (A.7.1) |
-| C.1 | `AccessDeniedException ... dynamodb` | A policy não tem permissão na tabela: Well |
-| C.2 | Pilares **sem** `taxa` | O deploy não pegou o código novo: confira se o A.1.2 (`curva.convencao_prazo`) foi aplicado |
-| C.2 | `taxa: null` | A curva sem convenção no cadastro do IM8: me mande o item |
-| C.2 | Status `QUEUED` parado | O `TABLE_NAME` da gravação está vazio: confira o B.3.3 |
+1. **`obterdadoscurva`** → **Testar** → **Criar novo evento** → nome `t2-usd-1012`.
+2. Cole:
+
+```json
+[
+  {
+    "payload": {
+      "key": null,
+      "value": {
+        "codigo_curva": "2305",
+        "nome_curva": "USD_KLm0_RM01",
+        "data_liberacao": "20261210",
+        "data_inclusao": "2026-12-14T16:05:00Z"
+      }
+    }
+  }
+]
+```
+
+3. **Salvar** → **Testar** → esperado: `"CAPTURADA"`, `total_pilares` = **66**, `enviada_fila` = `true`.
+4. Espere **1 minuto** → tabela → **Executar** → **PK** `CURVE#2305#20261210` / **SK** `EVENT#2026-12-14T16:05:00Z` → **`DELIVERED`** ✅
+5. **📸 Print 3:** o item `DELIVERED` da USD.
 
 ---
 
-## Checklist
+## T3: Evento repetido (o mesmo evento do T1)
 
-- [ ] A.1: taxa aplicada no código
-- [ ] A.2: tfvars DEV da captura com `TABLE_NAME`, `TTL_DIAS` e `CAPITALIZACAO`
-- [ ] A.3: tfvars HOM da captura com `TABLE_NAME` vazio
-- [ ] A.4: melhorias opcionais (se faltavam)
-- [ ] A.5: testes passando
-- [ ] A.6 e A.7: deploy + layer do CA + variáveis conferidas
-- [ ] B: gravação com `TABLE_NAME` no tfvars DEV + deploy
-- [ ] C: item `DELIVERED` com `taxa` nos pilares (print para o Nath)
+1. **`obterdadoscurva`** → **Testar** → no seletor de eventos, escolha **`t1-cui-1012`** (não mude nada) → **Testar**.
+2. Esperado: `"status": "DUPLICADA"`, com o **mesmo** `sk` do T1 (`EVENT#2026-12-14T16:00:00Z`).
+3. Tabela → **Executar** → **não** aparece item novo da CUI. O item do T1 continua `DELIVERED`.
+
+---
+
+## T4: Republicação com os mesmos pontos (CUI com outro horário)
+
+1. **`obterdadoscurva`** → **Testar** → **Criar novo evento** → nome `t4-cui-1012-repub`.
+2. Cole:
+
+```json
+[
+  {
+    "payload": {
+      "key": null,
+      "value": {
+        "codigo_curva": "6453",
+        "nome_curva": "CUI_KLm0_RM01",
+        "data_liberacao": "20261210",
+        "data_inclusao": "2026-12-14T16:10:00Z"
+      }
+    }
+  }
+]
+```
+
+3. **Salvar** → **Testar** → esperado: `"status": "DUPLICADA"`, agora com o **novo** `sk` (`EVENT#2026-12-14T16:10:00Z`).
+4. Tabela → **Executar** → item **PK** `CURVE#6453#20261210` / **SK** `EVENT#2026-12-14T16:10:00Z`:
+
+| Coluna | Valor esperado |
+|---|---|
+| `status` | **`DUPLICATE`** |
+| `duplicateOf` | `EVENT#2026-12-14T16:00:00Z` (o item entregue no T1) |
+| `payloadHash` | igual ao do item do T1 |
+
+> **T3 x T4:** no T3 é o **mesmo evento** (nem busca no IM8). No T4 é um **evento novo**: a captura busca no IM8, vê que os pontos são idênticos aos de uma versão já entregue e **não reenvia** para o Murex.
+
+---
+
+## PASSO 5: Conferir a fila e a DLQ
+
+Espere **3 a 5 minutos** depois do T4.
+
+### 5.1. Gráficos da fila principal
+1. **SQS** → clique no **nome** `murex-curves-queue-dev` → aba **Monitoramento** → atualize (↻).
+2. No horário dos testes (UTC):
+
+| Gráfico | Esperado |
+|---|---|
+| **Número de mensagens enviadas** | subiu **2** (T1 e T2; T3 e T4 não enviam) |
+| **Número de mensagens excluídas** | subiu **2** (a gravação processou as duas) |
+| **Número aproximado de mensagens visíveis** | **0** |
+
+### 5.2. DLQ
+**SQS** → lista de filas → linha **`murex-curves-queue-dev-dlq`** → **Mensagens disponíveis = 0** ✅
+
+---
+
+## PASSO 6: Log da gravação (evidência do XML)
+
+1. Console → **CloudWatch** → menu da esquerda **Logs** → **Logs Insights** (ou **Log Analytics**).
+2. **Escopo da consulta**:
+   - Chip **Grupo de logs** = `/aws/lambda/gravardadosmurexuruguai`
+   - Se houver o chip **Classe de log**, **remova** clicando no **x**.
+3. **Período** (canto superior direito): **1h**. Se os testes foram há mais de 1h, use **3h**.
+4. Apague o texto da caixa de código e cole:
+```
+fields @timestamp, @message
+| filter @message like /entregue/
+| sort @timestamp desc
+| limit 20
+```
+5. **Executar**.
+6. Esperado: **2 linhas** "XML da curva entregue.", uma com `codigo_curva: 6453` e outra com `2305`. Abra a da CUI (setinha **▸**) → o `correlation_id` tem que ser o **mesmo** do T1.2.
+7. **📸 Print 4:** a linha da CUI aberta.
+
+> Se vier "Sem resultados" com **0 B escaneados**: confira se o chip **Classe de log** foi removido e se o período cobre o horário dos testes. Se continuar 0 B, não tem problema: os Passos 5.1 e 5.2 e o status `DELIVERED` na tabela já comprovam o fluxo.
+
+---
+
+## Se der algo diferente
+
+| Onde | O que aparece | Causa | O que fazer |
+|---|---|---|---|
+| T1/T2 | Erro de SSL / `ca_bundle.crt` | A layer do CA saiu | Passo 0.1 |
+| T1/T2 | `"ERRO"` com `Internal Server Error` | O IM8 respondeu 500 | Esperar 15 min e repetir com **outro horário** no `data_inclusao` |
+| T1/T2 | `"ERRO"` com "sem pontos" / HTTP 204 | O IM8 sem pontos nessa data | Trocar `20261210` por `20261209` |
+| T1/T2 | `"DUPLICADA"` logo de primeira | Esse `data_inclusao` já foi usado | Trocar o horário (ex.: `16:01:00Z`) |
+| T1.3 | `status` = `QUEUED` | A gravação ainda não processou | Esperar mais 1 min; se continuar, olhar a DLQ |
+| T1.3 | `status` = `ERROR`, `lastError` "sem configuração Murex" | O deploy da gravação não levou o JSON novo | Conferir o `app/src/curvas_murex_dev_teste.json` no repo e o `CURVAS_MUREX_CONFIG` |
+| T1.3 | `status` = `ERROR`, outro `lastError` | Falha na gravação | Print do `lastError` |
+| T1.3 | Pilar sem `taxa` | O código da taxa não está na captura | Print do item |
+| 5.2 | DLQ > 0 | A gravação falhou 3 vezes | **Pesquisar mensagens** na DLQ (pode, só na DLQ) → print do corpo + Passo 6 com `filter @message like /Falha\|rro/` |
+
+---
+
+## Checklist e evidências
+
+- [ ] Passo 0: layer, variáveis, gatilho e DLQ zerada
+- [ ] T1: CUI `DELIVERED` com `taxa` nos pilares → **📸 Prints 1 e 2**
+- [ ] T2: USD_KLm0 `DELIVERED` (66 pilares) → **📸 Print 3**
+- [ ] T3: `DUPLICADA` (evento repetido, sem item novo)
+- [ ] T4: `DUPLICADA` + item `DUPLICATE` com `duplicateOf`
+- [ ] Passo 5: enviadas = excluídas = 2, DLQ = 0
+- [ ] Passo 6: log "XML da curva entregue." com o mesmo `correlation_id` → **📸 Print 4**
+
+Tudo marcado: **fluxo de DEV validado na versão final.** Os prints 1 a 4 servem de evidência para o Nacho, o Alex e o Well.
